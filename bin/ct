@@ -1,0 +1,363 @@
+#!/usr/bin/env bash
+# ct: open the current folder's persistent tmux workspace.
+#
+# Usage:
+#   ct [dir]        open dir's workspace (default: current folder); accepts C:\ paths
+#   ct -d [dir]     create/restore it but don't attach (prints the session name)
+#   ct ls           list known workspaces
+#   ct reset [dir]  close dir's workspace and forget its saved tabs
+#   ct save         snapshot every live ct workspace (run by tmux hooks)
+#
+# A workspace is a tmux session named after its folder. Its tabs are snapshotted
+# to $CT_STATE_DIR so they outlive the tmux server (WSL idle shutdown, reboot);
+# `ct` rebuilds them and each tab resumes its own Claude conversation. Which
+# conversation a tab holds is recorded by a Claude SessionStart hook
+# (windows/claude-tab-hook.js) writing to the tab's $CT_TAB_FILE.
+
+set -euo pipefail
+
+CT_BIN=$(readlink -f -- "${BASH_SOURCE[0]}")
+CT_SHARE=$(readlink -f -- "${CT_SHARE:-$(dirname -- "$CT_BIN")/../share/ct}")
+CT_STATE_DIR=${CT_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ct}
+CT_TEMPLATE=${CT_TEMPLATE:-${XDG_CONFIG_HOME:-$HOME/.config}/ct/template}
+CT_CLAUDE=${CT_CLAUDE:-claude.exe}
+# Seconds between background snapshots; hooks cover most changes, this covers
+# the rest (cd inside a tab, starting/quitting Claude) before a hard shutdown.
+CT_SAVE_INTERVAL=${CT_SAVE_INTERVAL:-60}
+export CT_BIN CT_SHARE CT_STATE_DIR CT_CLAUDE
+
+# Hook slot ct uses in tmux's global hook arrays. A fixed index other than 0
+# keeps ct from clobbering hooks the user sets with a plain `set-hook -g`.
+HOOK_SLOT=77
+# Field separator for reading tmux output. Not whitespace, so `read` keeps
+# empty fields (a tab separator would collapse them and shift columns).
+SEP=$'\x1f'
+TAB_RE='^[0-9a-f]{8}$'
+UUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+
+die() { printf 'ct: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'ct: %s\n' "$*" >&2; }
+
+usage() { sed -n '2,9s/^# \{0,1\}//p' "$CT_BIN"; }
+
+# --- identity -----------------------------------------------------------------
+
+# Canonical absolute path of the folder to open. Windows paths (from
+# PowerShell, `ct C:\foo`) are mapped to their /mnt/<drive> form first.
+resolve_dir() {
+  local d=${1:-$PWD}
+  if [[ $d =~ ^[A-Za-z]:([\\/]|$) ]]; then
+    d=$(wslpath -u "$d") || die "can't map Windows path: $1"
+  fi
+  [ -d "$d" ] || die "not a directory: ${1:-$PWD}"
+  (cd -- "$d" && pwd -P)
+}
+
+# Session name for a folder: readable basename + short hash of the full path,
+# so two folders named "app" never share a workspace. Deterministic, so the
+# name alone finds both the live session and the saved state.
+key_for() {
+  local k=$1 base
+  # drvfs is case-insensitive: C:\Foo and /mnt/c/foo must be one workspace.
+  [[ $k =~ ^/mnt/[a-zA-Z](/|$) ]] && k=${k,,}
+  if [ "$k" = / ]; then base=root; else base=$(basename -- "$k"); fi
+  # tmux rejects "." and ":" in session names; keep names shell-friendly too.
+  base=$(printf %s "$base" | tr -c 'A-Za-z0-9_-' '_')
+  printf '%s-%s' "${base:0:40}" "$(printf %s "$k" | sha1sum | cut -c1-6)"
+}
+
+new_tab_id() { od -An -N4 -tx1 /dev/urandom | tr -d ' \n'; }
+
+has_session() { tmux has-session -t "=$1" 2>/dev/null; }
+
+state_dir() { printf '%s/%s' "$CT_STATE_DIR" "$1"; }
+
+# --- building a workspace -----------------------------------------------------
+
+# Rows to build, one per tab: tab<TAB>kind<TAB>active<TAB>resume<TAB>name<TAB>cwd.
+# Saved state if it has any valid tab, else the template.
+plan_tabs() {
+  local key=$1 dir=$2 sd rows
+  sd=$(state_dir "$key")
+  if [ -f "$sd/tabs.tsv" ]; then
+    rows=$(plan_from_state "$sd" "$dir")
+    if [ -n "$rows" ]; then printf '%s\n' "$rows"; return; fi
+    warn "saved tabs for $dir are unreadable; starting from the template"
+  fi
+  plan_from_template "$dir"
+}
+
+# Saved snapshot -> rows. Invalid lines are skipped. A tab resumes Claude only
+# if Claude was running at the last save and the hook recorded a valid id.
+plan_from_state() {
+  local sd=$1 dir=$2 tab kind active running name cwd extra resume
+  while IFS=$'\t' read -r tab kind active running name cwd extra; do
+    [[ $tab =~ $TAB_RE ]] || continue
+    [[ $kind == shell || $kind == claude ]] || continue
+    [[ $active == [01] && $running == [01] && -z $extra && -n $name ]] || continue
+    [ -d "$cwd" ] || cwd=$dir   # folder moved or deleted since: fall back
+    resume=-
+    if [ "$running" = 1 ] && [ -f "$sd/$tab.claude" ]; then
+      resume=$(tr -d '\r\n ' < "$sd/$tab.claude")
+      [[ $resume =~ $UUID_RE ]] || resume=-
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$tab" "$kind" "$active" "$resume" "$name" "$cwd"
+  done < "$sd/tabs.tsv"
+}
+
+# Template -> rows (fresh tab ids, all in the folder, first tab active).
+# Falls back to the shipped template, then to a built-in one, if the user's is
+# missing or has no valid lines.
+plan_from_template() {
+  local dir=$1 f name kind rest first=1 rows=""
+  for f in "$CT_TEMPLATE" "$CT_SHARE/template"; do
+    [ -f "$f" ] || continue
+    while read -r name kind rest; do
+      [[ -z $name || $name == \#* ]] && continue
+      if [[ $kind != shell && $kind != claude ]]; then
+        warn "$f: ignoring '$name $kind' (kind must be shell or claude)"
+        continue
+      fi
+      rows+=$(printf '%s\t%s\t%s\t-\t%s\t%s' \
+        "$(new_tab_id)" "$kind" "$first" "${name//[^A-Za-z0-9_.-]/_}" "$dir")$'\n'
+      first=0
+    done < "$f"
+    [ -n "$rows" ] && break
+  done
+  if [ -z "$rows" ]; then
+    warn "no usable template; using term1 + claude1"
+    rows=$(printf '%s\tshell\t1\t-\tterm1\t%s\n%s\tclaude\t0\t-\tclaude1\t%s' \
+      "$(new_tab_id)" "$dir" "$(new_tab_id)" "$dir")$'\n'
+  fi
+  printf '%s' "$rows"
+}
+
+# Create the session from planned rows. Every tab runs `ct _shell`; tab id and
+# kind are set as window options here (not by the shell) so a snapshot taken
+# right after building is complete.
+#
+# Per-tab data goes to `ct _shell` as arguments, not `-e` variables:
+# `new-session -e` sets the *session* environment, so the first tab's id (and
+# its resume id) would leak into every tab opened later.
+build_session() {
+  local key=$1 dir=$2 q tab kind active resume name cwd wid cmd out active_wid="" first=1
+  q=$(printf %q "$CT_BIN")
+  while IFS=$'\t' read -r tab kind active resume name cwd; do
+    # All fields are validated tokens (key, hex id, kind, uuid): safe unquoted.
+    cmd="$q _shell $key $tab $kind"
+    [ "$resume" != - ] && cmd+=" $resume"
+    if [ "$first" = 1 ]; then
+      if ! out=$(tmux new-session -d -P -F '#{window_id}' -s "$key" -n "$name" -c "$cwd" "$cmd" 2>&1); then
+        # Lost a race with another `ct` opening the same folder: use theirs.
+        has_session "$key" && return 0
+        die "could not create tmux session $key: $out"
+      fi
+      wid=$out
+      first=0
+    else
+      wid=$(tmux new-window -d -P -F '#{window_id}' -t "=$key:" -n "$name" -c "$cwd" "$cmd")
+    fi
+    tmux set -w -t "$wid" @ct_tab "$tab"
+    tmux set -w -t "$wid" @ct_kind "$kind"
+    # Keep saved names: otherwise tmux renames the tab to whatever runs in it.
+    tmux set -w -t "$wid" automatic-rename off
+    [ "$active" = 1 ] && active_wid=$wid
+  done < <(plan_tabs "$key" "$dir")
+  [ -n "$active_wid" ] && tmux select-window -t "$active_wid"
+  tmux set -t "=$key:" @ct_key "$key"
+  tmux set -t "=$key:" @ct_dir "$dir"
+  # Tabs opened later with `prefix c` / splits also become ct tabs.
+  tmux set -t "=$key:" default-command "$q _shell"
+  # Room for the whole tab suite: the default status bar spends ~40 columns
+  # on host + clock and truncates the session name, cutting tabs off at
+  # ordinary terminal widths. Show the folder name instead (this session only).
+  tmux set -t "=$key:" status-left "#[bold]#{=/24/...:#{b:@ct_dir}}#[nobold] | "
+  tmux set -t "=$key:" status-left-length 30
+  tmux set -t "=$key:" status-right ""
+  # Only now may snapshots include it; a half-built session must never
+  # overwrite good saved state.
+  tmux set -t "=$key:" @ct_ready 1
+}
+
+# Server-wide setup, idempotent: snapshot hooks plus one background saver.
+ensure_server() {
+  local q h pid
+  q=$(printf %q "$CT_BIN")
+  for h in client-detached after-new-window window-unlinked after-rename-window; do
+    tmux set-hook -g "$h[$HOOK_SLOT]" "run-shell -b '$q save >/dev/null 2>&1'"
+  done
+  pid=$(tmux show -gqv @ct_saver)
+  if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+    tmux run-shell -b "$q _saver >/dev/null 2>&1"
+  fi
+}
+
+attach() {
+  if [ -n "${TMUX:-}" ]; then
+    tmux switch-client -t "=$1"
+  else
+    exec tmux attach-session -t "=$1"
+  fi
+}
+
+# --- snapshots ----------------------------------------------------------------
+
+# Snapshot every ready ct session. Targets sessions by id, so it also works if
+# a session was renamed.
+cmd_save() {
+  local sid key ready
+  while IFS=$SEP read -r sid key ready; do
+    [ "$ready" = 1 ] && [ -n "$key" ] && { save_session "$sid" "$key" || true; }
+  done < <(tmux list-sessions -F "#{session_id}$SEP#{@ct_key}$SEP#{@ct_ready}" 2>/dev/null)
+}
+
+# Write <state>/<key>/tabs.tsv atomically (temp file + rename) and drop
+# conversation ids of tabs that no longer exist.
+save_session() {
+  local sid=$1 key=$2 sd tmp comm wid pid tab kind active name cwd dir
+  local -A claude_in=()
+  # The session can vanish between listing and saving (last tab closed).
+  tmux has-session -t "$sid" 2>/dev/null || return 0
+  dir=$(tmux show -qv -t "$sid:" @ct_dir 2>/dev/null)
+  [ -n "$dir" ] || return 0
+  sd=$(state_dir "$key")
+  mkdir -p "$sd"
+  comm=$(basename -- "$CT_CLAUDE"); comm=${comm:0:15}   # pgrep matches 15-char comm
+  # A window counts as a Claude tab if any of its panes has Claude as a child.
+  while IFS=$SEP read -r wid pid; do
+    if pgrep -P "$pid" -x "$comm" >/dev/null 2>&1; then claude_in[$wid]=1; fi
+  done < <(tmux list-panes -s -t "$sid" -F "#{window_id}$SEP#{pane_pid}" 2>/dev/null)
+  tmp=$(mktemp "$sd/.tabs.XXXXXX")
+  while IFS=$SEP read -r wid tab kind active name cwd; do
+    # A tab created a moment ago may not have its id yet; the next save gets it.
+    [[ $tab =~ $TAB_RE ]] || continue
+    [ "$kind" = claude ] || kind=shell
+    name=${name//[$'\t\n']/ }; [ -n "$name" ] || name=tab
+    [[ $cwd == *[$'\t\n']* || -z $cwd ]] && cwd=$dir
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$tab" "$kind" "$active" "${claude_in[$wid]:-0}" "$name" "$cwd"
+  done < <(tmux list-windows -t "$sid" -F "#{window_id}$SEP#{@ct_tab}$SEP#{@ct_kind}$SEP#{window_active}$SEP#{window_name}$SEP#{pane_current_path}" 2>/dev/null) > "$tmp"
+  # Nothing listed (session died mid-save): keep the previous snapshot.
+  if [ ! -s "$tmp" ]; then rm -f "$tmp"; return 0; fi
+  printf '%s\n' "$dir" > "$sd/dir"
+  mv -f "$tmp" "$sd/tabs.tsv"
+  # Forget conversations of closed tabs so a reused id can't resume them.
+  local f
+  for f in "$sd"/*.claude; do
+    [ -e "$f" ] || continue
+    tab=$(basename -- "$f" .claude)
+    cut -f1 "$sd/tabs.tsv" | grep -qx -- "$tab" || rm -f "$f"
+  done
+}
+
+# Background loop started once per tmux server; exits with the server.
+cmd_saver() {
+  tmux set -g @ct_saver "$$"
+  while sleep "$CT_SAVE_INTERVAL"; do
+    tmux list-sessions >/dev/null 2>&1 || exit 0
+    cmd_save
+  done
+}
+
+# --- tab internals ------------------------------------------------------------
+
+# Entry point of every tab: tag the window, point Claude's hook at this tab's
+# conversation file, then become the user's shell. Must never fail to give a
+# shell, so errors here are tolerated rather than fatal.
+#   ct _shell <key> <tab> <kind> [resume-id]   tab built by ct
+#   ct _shell                                  tab opened by hand (default-command)
+cmd_shell() {
+  set +e
+  local pane=${TMUX_PANE:-} key=${1:-} tab=${2:-}
+  unset CT_KIND CT_RESUME
+  # Only for the rcfile of this one shell; never session-wide.
+  [ -n "${3:-}" ] && export CT_KIND=$3
+  [ -n "${4:-}" ] && export CT_RESUME=$4
+  if [ -n "$pane" ]; then
+    [ -n "$key" ] || key=$(tmux show -qv -t "$pane" @ct_key 2>/dev/null)
+    # Splits share their window's tab (and so its conversation file).
+    [ -n "$tab" ] || tab=$(tmux show -wqv -t "$pane" @ct_tab 2>/dev/null)
+    if ! [[ $tab =~ $TAB_RE ]]; then
+      # A tab opened by hand (prefix c): give it an identity of its own.
+      tab=$(new_tab_id)
+      tmux set -w -t "$pane" @ct_tab "$tab"
+      tmux set -w -t "$pane" @ct_kind shell
+      # The after-new-window snapshot ran before this id existed; take another.
+      "$CT_BIN" save >/dev/null 2>&1 &
+    fi
+    if [ -n "$key" ]; then
+      mkdir -p "$(state_dir "$key")"
+      export CT_TAB_FILE="$(state_dir "$key")/$tab.claude"
+      # WSLENV forwards CT_TAB_FILE to Windows claude.exe; /p maps the path.
+      case ":${WSLENV:-}:" in
+        *:CT_TAB_FILE/p:*) ;;
+        *) local w=${WSLENV:-}; w=${w%:}; export WSLENV="${w:+$w:}CT_TAB_FILE/p" ;;
+      esac
+    fi
+  fi
+  exec bash --rcfile "$CT_SHARE/tab.bashrc" -i
+}
+
+# Called by a tab shell's EXIT trap when the user exits it (not on hangup).
+# If it was the workspace's last pane, the user closed everything on purpose:
+# forget the snapshot so the next `ct` starts fresh from the template.
+cmd_closed() {
+  local pane=${1:?pane} key n
+  key=$(tmux show -qv -t "$pane" @ct_key 2>/dev/null) || return 0
+  [ -n "$key" ] || return 0
+  n=$(tmux list-panes -s -t "$pane" 2>/dev/null | wc -l)
+  if [ "$n" -le 1 ]; then
+    tmux set -t "$pane" @ct_ready 0 2>/dev/null || true
+    rm -rf -- "$(state_dir "$key")"
+  fi
+}
+
+# --- user commands ------------------------------------------------------------
+
+cmd_ls() {
+  local sd key dir tabs live
+  [ -d "$CT_STATE_DIR" ] || return 0
+  for sd in "$CT_STATE_DIR"/*/; do
+    [ -f "$sd/tabs.tsv" ] || continue
+    key=$(basename -- "$sd")
+    dir=$(cat "$sd/dir" 2>/dev/null || echo '?')
+    tabs=$(wc -l < "$sd/tabs.tsv")
+    if has_session "$key"; then live=live; else live=saved; fi
+    printf '%-5s  %2s tabs  %s\n' "$live" "$tabs" "$dir"
+  done
+}
+
+cmd_reset() {
+  local dir key
+  dir=$(resolve_dir "${1:-}")
+  key=$(key_for "$dir")
+  if has_session "$key"; then
+    tmux set -t "=$key:" @ct_ready 0
+    tmux kill-session -t "=$key"
+  fi
+  rm -rf -- "$(state_dir "$key")"
+  printf 'ct: reset %s\n' "$dir"
+}
+
+main() {
+  local detach=0 dir key
+  case ${1:-} in
+    -h|--help) usage; return ;;
+    ls) cmd_ls; return ;;
+    reset) shift; cmd_reset "$@"; return ;;
+    save) cmd_save; return ;;
+    _shell) shift; cmd_shell "$@" ;;
+    _saver) cmd_saver; return ;;
+    _closed) shift; cmd_closed "$@"; return ;;
+    -d) detach=1; shift ;;
+    -*) die "unknown option: $1 (see ct --help)" ;;
+  esac
+  [ $# -le 1 ] || die "too many arguments (see ct --help)"
+  dir=$(resolve_dir "${1:-}")
+  key=$(key_for "$dir")
+  has_session "$key" || build_session "$key" "$dir"
+  ensure_server
+  cmd_save
+  if [ "$detach" = 1 ]; then printf '%s\n' "$key"; else attach "$key"; fi
+}
+
+main "$@"

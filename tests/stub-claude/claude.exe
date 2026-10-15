@@ -1,0 +1,11 @@
+#!/bin/bash
+# Test stand-in for Windows claude.exe. Named claude.exe so its process name
+# matches what ct looks for. It logs its arguments, then does what the real
+# SessionStart hook does: write the conversation id to $CT_TAB_FILE (the
+# resumed id for --resume, otherwise a fresh one). Then it idles like a TUI.
+printf '%s|%s\n' "${CT_TAB_FILE:-}" "$*" >> "${STUB_LOG:?STUB_LOG unset}"
+if [ "${1:-}" = --resume ]; then id=$2; else id=$(cat /proc/sys/kernel/random/uuid); fi
+[ -n "${CT_TAB_FILE:-}" ] && printf '%s\n' "$id" > "$CT_TAB_FILE"
+echo "STUB CLAUDE RUNNING $id"
+# Quit on a line "q" (stands in for /exit); stay alive otherwise.
+while read -r line; do [ "$line" = q ] && exit 0; done

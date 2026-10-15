@@ -1,0 +1,11 @@
+# ct default tab suite for a folder opened for the first time.
+# One tab per line, left to right:  <name>  <kind>
+#   shell   plain terminal
+#   claude  terminal showing a "type claude to open Claude here" hint
+# Edit your copy at ~/.config/ct/template; this file is the fallback.
+term1    shell
+term2    shell
+claude1  claude
+claude2  claude
+claude3  claude
+claude4  claude
