@@ -80,7 +80,11 @@ kill_server() {
 
 # Attach a real client (through a pty) the way a terminal window would.
 attach_client() {
-  script -qfc "tmux attach -t =$1" /dev/null >/dev/null 2>&1 &
+  # script turns EOF on its stdin into a ^D typed into the client, which the
+  # active tab's shell reads as "exit". A FIFO opened read-write never hits
+  # EOF and dies with script, so it leaves nothing behind.
+  [ -p "$T/client.in" ] || mkfifo "$T/client.in"
+  script -qfc "tmux attach -t =$1" /dev/null 0<>"$T/client.in" >/dev/null 2>&1 &
   wait_for "[ \"\$(tmux list-clients | wc -l)\" -ge 1 ]"
 }
 
