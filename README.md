@@ -40,7 +40,8 @@ ct ls           list known workspaces (live or saved)
 ct reset [dir]  close dir's workspace and forget its saved tabs
 ```
 
-Inside a workspace, tmux works as usual. Tabs you add (`prefix c`) are tracked too. Typing `exit` in the **last** tab
+Inside a workspace, tmux works as usual, except that tabs and splits are numbered from 1, not 0 (`prefix 1` is the
+first tab). Tabs you add (`prefix c`) are tracked too. Typing `exit` in the **last** tab
 ends the workspace, so the next `ct` starts fresh from the template. Closing the terminal window, or WSL shutting down,
 keeps it.
 
@@ -92,7 +93,7 @@ To change the default tabs, edit `~/.config/ct/template` (one `name kind` per li
 ## Tests
 
 ```bash
-bash tests/test_ct.sh            # inside WSL: 59 integration tests (isolated tmux server + stub claude)
+bash tests/test_ct.sh            # inside WSL: 63 integration tests (isolated tmux server + stub claude)
 node tests/test_hook.js          # Claude hook
 node tests/test_settings_hook.js # settings.json editor
 ```

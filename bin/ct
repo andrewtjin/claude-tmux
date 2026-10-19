@@ -177,7 +177,20 @@ build_session() {
 # Idempotent and separate from building, so `ct` and `ct _refresh` can bring
 # sessions made by an older ct up to date without restarting them.
 configure_session() {
-  local t=$1
+  local t=$1 first="" w
+  # Tabs and splits count from 1, like the number keys, not tmux's 0.
+  # base-index only numbers tabs opened from now on, so a session that still
+  # has a tab 0 is renumbered: always a fresh build (tmux makes its first tab
+  # before session options can be set), and a session an older ct made.
+  # In place: same order, same window ids, nothing restarts. Tabs are listed
+  # in index order, so tab 0 exists iff it is listed first.
+  tmux set -t "$t" base-index 1
+  read -r first < <(tmux list-windows -t "$t" -F '#{window_index}') || true
+  if [ "$first" = 0 ]; then tmux move-window -r -t "$t"; fi
+  # pane-base-index is a window option; tabs opened later get it in cmd_shell.
+  while read -r w; do
+    tmux set -w -t "$w" pane-base-index 1
+  done < <(tmux list-windows -t "$t" -F '#{window_id}')
   # Room for the whole tab suite: the default status bar spends ~40 columns
   # on host + clock and truncates the session name, cutting tabs off at
   # ordinary terminal widths. Show the folder name instead (this session only).
@@ -306,6 +319,8 @@ cmd_shell() {
       tab=$(new_tab_id)
       tmux set -w -t "$pane" @ct_tab "$tab"
       tmux set -w -t "$pane" @ct_kind shell
+      # Splits count from 1 here too (see configure_session).
+      tmux set -w -t "$pane" pane-base-index 1
       # The after-new-window snapshot ran before this id existed; take another.
       "$CT_BIN" save >/dev/null 2>&1 &
     fi

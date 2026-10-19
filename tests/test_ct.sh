@@ -61,6 +61,10 @@ wait_for() {
 }
 
 wins() { tmux list-windows -t "=$1" -F '#{window_name}' | paste -sd' '; }
+idx() { tmux list-windows -t "=$1" -F '#{window_index}' | paste -sd' '; }
+# Every pane of a session as "window pane pid": same output = same tabs, in
+# the same order, with nothing restarted.
+panes_of() { tmux list-panes -s -t "=$1" -F '#{window_id} #{pane_id} #{pane_pid}' | paste -sd' '; }
 wid() { tmux list-windows -t "=$1" -F '#{window_id} #{window_name}' | awk -v n="$2" '$2==n{print $1}'; }
 tab_of() { tmux show -wqv -t "$1" @ct_tab; }
 screen() { tmux capture-pane -p -t "$1"; }
@@ -126,11 +130,53 @@ test_status_bar_fits_all_tabs_at_80_columns() {
   local key; key=$("$CT" -d "$W/my-project")
   assert_has "$(tmux display -p -t "=$key:" '#{T:status-left}')" "my-project" "folder name shown"
   assert_eq "$(tmux show -v -t "=$key:" status-right)" "" "status-right"
-  # Widest default suite: left + "0:term1* 1:term2 ... 5:claude4" must fit in 80.
+  # Widest default suite: left + "1:term1* 2:term2 ... 6:claude4" must fit in 80.
   local left tabs
   left=$(tmux display -p -t "=$key:" '#{T:status-left}' | sed 's/#\[[^]]*\]//g')
   tabs=$(tmux list-windows -t "=$key" -F '#I:#W#F' | paste -sd' ')
   [ $(( ${#left} + ${#tabs} )) -le 80 ] || bad "status too wide: ${#left}+${#tabs} > 80"
+}
+
+test_tabs_and_splits_count_from_1() {
+  local key w; key=$("$CT" -d "$W")
+  assert_eq "$(idx "$key")" "1 2 3 4 5 6" "tab numbers"
+  assert_eq "$(active "$key")" term1 "active tab"
+  w=$(wid "$key" term1)
+  tmux split-window -d -t "$w"
+  assert_eq "$(tmux list-panes -t "$w" -F '#{pane_index}' | paste -sd' ')" "1 2" "split numbers"
+  # A tab opened by hand (prefix c) comes next; its shell numbers its splits.
+  tmux new-window -d -t "=$key:" -n extra
+  w=$(wid "$key" extra)
+  wait_for "[ \"\$(tmux show -wqv -t '$w' pane-base-index)\" = 1 ]"
+  assert_eq "$(idx "$key")" "1 2 3 4 5 6 7" "hand-opened tab number"
+  "$CT" save; kill_server
+  "$CT" -d "$W" >/dev/null
+  assert_eq "$(idx "$key")" "1 2 3 4 5 6 7" "restored tab numbers"
+  assert_eq "$(active "$key")" term1 "restored active tab"
+}
+
+test_reopen_renumbers_session_made_by_older_ct() {
+  local key w before; key=$("$CT" -d "$W")
+  tmux select-window -t "$(wid "$key" claude2)"
+  # What an older ct left behind: tabs and splits counted from 0.
+  tmux set -t "=$key:" base-index 0; tmux move-window -r -t "=$key:"
+  for w in $(tmux list-windows -t "=$key" -F '#{window_id}'); do tmux set -w -t "$w" pane-base-index 0; done
+  assert_eq "$(idx "$key")" "0 1 2 3 4 5" "older numbering"
+  before=$(panes_of "$key")
+  "$CT" -d "$W" >/dev/null
+  assert_eq "$(idx "$key")" "1 2 3 4 5 6" "renumbered"
+  assert_eq "$(panes_of "$key")" "$before" "same tabs, same order, nothing restarted"
+  assert_eq "$(active "$key")" claude2 "active tab kept"
+  assert_eq "$(tmux list-panes -s -t "=$key" -F '#{pane_index}' | sort -u | paste -sd' ')" 1 "splits from 1"
+}
+
+# Renumbering is only the upgrade from 0: a gap left by a closed tab stays
+# (tmux's own default), so a tab never changes number under the user.
+test_reopen_leaves_tab_numbers_alone() {
+  local key; key=$("$CT" -d "$W")
+  tmux kill-window -t "$(wid "$key" claude1)"
+  "$CT" -d "$W" >/dev/null
+  assert_eq "$(idx "$key")" "1 2 4 5 6" "tab numbers"
 }
 
 # --- scrolling ----------------------------------------------------------------
@@ -343,12 +389,15 @@ test_refresh_upgrades_live_sessions_in_place() {
   local key k2 before; key=$("$CT" -d "$W"); mkdir -p "$W/b"; k2=$("$CT" -d "$W/b")
   tmux new-session -d -s plain
   for k in "$key" "$k2"; do tmux set -t "=$k:" -u mouse; done
+  tmux set -t "=$key:" base-index 0; tmux move-window -r -t "=$key:"
   tmux unbind -n PPage
   before=$(tmux list-windows -a -F '#{window_id}' | paste -sd' ')
   "$CT" _refresh || bad "refresh failed"
   assert_eq "$(tmux show -v -t "=$key:" mouse)" on "first session"
   assert_eq "$(tmux show -v -t "=$k2:" mouse)" on "second session"
+  assert_eq "$(idx "$key")" "1 2 3 4 5 6" "first session renumbered"
   assert_eq "$(tmux show -v -t =plain: mouse 2>/dev/null)" "" "plain session untouched"
+  assert_eq "$(idx plain)" 0 "plain session numbering untouched"
   assert_has "$(tmux list-keys -T root PPage)" "copy-mode -eu" "PgUp binding"
   assert_has "$(tmux list-keys -T root WheelUpPane)" "@ct_key" "wheel binding"
   assert_eq "$(tmux list-windows -a -F '#{window_id}' | paste -sd' ')" "$before" "no tab rebuilt"
