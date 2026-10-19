@@ -58,6 +58,26 @@ To change the default tabs, edit `~/.config/ct/template` (one `name kind` per li
   tabs the hook does nothing.
 - ct sessions get a compact status bar (folder name, then tabs) so all six tabs fit. Other tmux sessions are untouched,
   and no `~/.tmux.conf` is needed.
+- **Claude runs in its fullscreen mode in ct tabs** (`CLAUDE_CODE_NO_FLICKER=1`, passed to `claude.exe` via `WSLENV`).
+  Fullscreen Claude handles the wheel, PgUp/PgDn and **select-to-copy** itself: drag over text and it goes straight
+  to the Windows clipboard ("copied N chars"). Claude's default renderer doesn't work in a tmux pane: scrolling and
+  selecting fall to tmux's copy mode, which freezes the view while Claude keeps drawing underneath and swallows what
+  you type. To keep the default renderer anyway, put `export CLAUDE_CODE_NO_FLICKER=0` in `~/.bashrc`. (Claude's own
+  `/tui default` only lasts until that tab's Claude is next started; ct's setting outranks it.)
+- **Scrolling** in shell tabs works like outside tmux. ct turns tmux's mouse mode on for its sessions, so the wheel
+  scrolls a tab's history (tmux copy mode) instead of sending Up/Down arrow keys. **PgUp** also scrolls back a page,
+  and PgUp/PgDn keep paging; scrolling or paging past the bottom returns to the prompt. Full-screen programs that
+  handle scrolling themselves (Claude, `less`, `vim`) still get the wheel and PgUp.
+  - PgUp scrolls only at a shell prompt. While another program runs in the tab (`git log`, `tail -f`, a dev server),
+    PgUp goes to that program; use the wheel, or `prefix PgUp`, to scroll back there.
+  - While a tab is scrolled back or selecting (`[n/m]` at its top right), keys go to tmux, not the shell. Scroll to
+    the bottom, or press `q`, to get back.
+  - **Select-to-copy** in shell tabs: drag, and the selection is copied to the Windows clipboard when you let go,
+    even if you let go over the status line or another pane; double-click copies a word. Right-click opens tmux's menu. Hold **Shift** for Windows Terminal's own select and
+    right-click paste. Ctrl+V pastes as usual.
+  - Re-running the installer applies new settings to open workspaces in place. Nothing restarts. Claude and shells
+    already running keep their old environment until restarted. In a tab opened before the update, `exec ~/.local/bin/ct _shell`
+    reloads the tab's shell (same tab, same conversation slot).
 
 ## Known limits
 
@@ -72,7 +92,7 @@ To change the default tabs, edit `~/.config/ct/template` (one `name kind` per li
 ## Tests
 
 ```bash
-bash tests/test_ct.sh            # inside WSL: 33 integration tests (isolated tmux server + stub claude)
+bash tests/test_ct.sh            # inside WSL: 59 integration tests (isolated tmux server + stub claude)
 node tests/test_hook.js          # Claude hook
 node tests/test_settings_hook.js # settings.json editor
 ```

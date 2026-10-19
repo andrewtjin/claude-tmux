@@ -25,6 +25,7 @@ setup() {
   mkdir -p "$TMUX_TMPDIR" "$HOME"
   W=$T/work; mkdir -p "$W"
   : > "$STUB_LOG"
+  CLIENTS=()
 }
 
 teardown() {
@@ -32,7 +33,15 @@ teardown() {
   saver=$(tmux show -gqv @ct_saver 2>/dev/null)
   tmux kill-server 2>/dev/null
   [ -n "$saver" ] && kill "$saver" 2>/dev/null
-  pkill -f "script -qfc tmux attach" 2>/dev/null
+  # A test whose server ended on its own (last tab exited, reset) leaves its
+  # saver asleep; find this test's by its private TMUX_TMPDIR, never by name
+  # alone (that would hit other runs and the real one).
+  local p
+  for p in $(pgrep -f ' _saver$'); do
+    tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qxF "TMUX_TMPDIR=$TMUX_TMPDIR" && kill "$p"
+  done
+  # Only this test's clients: a pattern would also hit other runs' clients.
+  [ ${#CLIENTS[@]} -gt 0 ] && kill "${CLIENTS[@]}" 2>/dev/null
   sleep 0.2
   rm -rf "$T"
 }
@@ -85,6 +94,7 @@ attach_client() {
   # EOF and dies with script, so it leaves nothing behind.
   [ -p "$T/client.in" ] || mkfifo "$T/client.in"
   script -qfc "tmux attach -t =$1" /dev/null 0<>"$T/client.in" >/dev/null 2>&1 &
+  CLIENTS+=($!)
   wait_for "[ \"\$(tmux list-clients | wc -l)\" -ge 1 ]"
 }
 
@@ -121,6 +131,327 @@ test_status_bar_fits_all_tabs_at_80_columns() {
   left=$(tmux display -p -t "=$key:" '#{T:status-left}' | sed 's/#\[[^]]*\]//g')
   tabs=$(tmux list-windows -t "=$key" -F '#I:#W#F' | paste -sd' ')
   [ $(( ${#left} + ${#tabs} )) -le 80 ] || bad "status too wide: ${#left}+${#tabs} > 80"
+}
+
+# --- scrolling ----------------------------------------------------------------
+
+# Type raw bytes into the attached client, as the terminal would.
+# Opened read-write: a plain >> would block forever if the client had died.
+type_keys() { printf "$1" 1<>"$T/client.in"; sleep 0.3; }
+in_mode() { tmux display -p -t "$1" '#{pane_in_mode}'; }
+scroll_pos() { tmux display -p -t "$1" '#{scroll_position}'; }
+PGUP='\033[5~' PGDN='\033[6~' WHEEL_UP='\033[<64;10;5M'
+
+# A ct tab with a screenful of history, attached, ready for scroll keys.
+scroll_setup() {
+  key=$("$CT" -d "$W"); w=$(wid "$key" term1)
+  send "$w" 'seq 1 200'
+  prompt "$w"
+  attach_client "$key"
+}
+
+test_mouse_on_only_in_ct_sessions() {
+  local key; key=$("$CT" -d "$W")
+  tmux new-session -d -s plain
+  assert_eq "$(tmux show -v -t "=$key:" mouse)" on "ct session mouse"
+  assert_eq "$(tmux show -v -t =plain: mouse 2>/dev/null)" "" "plain session mouse (inherits)"
+  assert_eq "$(tmux show -gv mouse)" off "global mouse untouched"
+}
+
+test_wheel_scrolls_history_instead_of_arrow_keys() {
+  local key w p1; scroll_setup
+  type_keys "$WHEEL_UP"
+  assert_eq "$(in_mode "$w")" 1 "copy mode after wheel"
+  p1=$(scroll_pos "$w")
+  [ "$p1" -gt 0 ] || bad "first notch didn't scroll"
+  type_keys "$WHEEL_UP"
+  [ "$(scroll_pos "$w")" -gt "$p1" ] || bad "second notch didn't scroll further"
+}
+
+test_wheel_reaches_fullscreen_apps() {
+  local key w; scroll_setup
+  # Claude fullscreen asks for mouse reporting and scrolls itself.
+  send "$w" "printf '\\033[?1049h\\033[?1000h\\033[?1006h'; cat -v"
+  wait_for "[ \"\$(tmux display -p -t '$w' '#{mouse_any_flag}')\" = 1 ]"
+  type_keys "$WHEEL_UP"
+  assert_eq "$(in_mode "$w")" 0 "no copy mode in mouse app"
+  wait_for "screen '$w' | grep -qF '^[[<64;'"
+}
+
+test_wheel_stock_in_non_ct_sessions() {
+  local key; key=$("$CT" -d "$W")
+  tmux new-session -d -s plain -c "$W" 'bash --norc'
+  tmux set -t =plain: mouse on
+  tmux send-keys -t =plain: 'seq 1 200' Enter
+  attach_client plain
+  type_keys "$WHEEL_UP"
+  assert_eq "$(in_mode =plain:)" 1 "stock: wheel enters copy mode"
+  assert_eq "$(scroll_pos =plain:)" 0 "stock: first notch doesn't scroll"
+}
+
+test_pgup_scrolls_and_pgdn_returns() {
+  local key w p1 p2; scroll_setup
+  type_keys "$PGUP"
+  assert_eq "$(in_mode "$w")" 1 "copy mode after PgUp"
+  p1=$(scroll_pos "$w")
+  [ "$p1" -gt 0 ] || bad "PgUp didn't scroll"
+  type_keys "$PGUP"; p2=$(scroll_pos "$w")
+  [ "$p2" -gt "$p1" ] || bad "2nd PgUp didn't scroll further ($p2 <= $p1)"
+  type_keys "$PGDN"
+  assert_eq "$(scroll_pos "$w")" "$p1" "PgDn pages back down"
+  type_keys "$PGDN$PGDN$PGDN"
+  assert_eq "$(in_mode "$w")" 0 "PgDn past the bottom leaves copy mode"
+  # Back in the shell, typing works again.
+  send "$w" 'echo back-$((40+2))'
+  wait_for "screen '$w' | grep -q back-42"
+}
+
+test_pgup_reaches_fullscreen_apps() {
+  local key w; scroll_setup
+  # An app on the alternate screen (like Claude fullscreen, less, vim) gets
+  # the key itself; cat -v shows it arrived as ^[[5~.
+  send "$w" "printf '\\033[?1049h'; cat -v"
+  wait_for "[ \"\$(tmux display -p -t '$w' '#{alternate_on}')\" = 1 ]"
+  type_keys "$PGUP"
+  assert_eq "$(in_mode "$w")" 0 "no copy mode in fullscreen app"
+  wait_for "screen '$w' | grep -qF '^[[5~'"
+}
+
+test_pgup_reaches_mouse_apps() {
+  local key w; scroll_setup
+  # An app that asked for mouse reporting (normal screen) keeps PgUp too.
+  send "$w" "printf '\\033[?1000h'; cat -v"
+  wait_for "[ \"\$(tmux display -p -t '$w' '#{mouse_any_flag}')\" = 1 ]"
+  type_keys "$PGUP"
+  assert_eq "$(in_mode "$w")" 0 "no copy mode in mouse app"
+  wait_for "screen '$w' | grep -qF '^[[5~'"
+}
+
+test_pgup_untouched_in_non_ct_sessions() {
+  local key; key=$("$CT" -d "$W")
+  tmux new-session -d -s plain -c "$W" 'bash --norc'
+  tmux send-keys -t =plain: 'cat -v' Enter
+  attach_client plain
+  type_keys "$PGUP"
+  assert_eq "$(in_mode =plain:)" 0 "no copy mode in plain session"
+  wait_for "screen =plain: | grep -qF '^[[5~'"
+}
+
+test_pgup_reaches_normal_screen_programs() {
+  local key w; scroll_setup
+  # Pagers like `git log` (less -X) and other programs stay on the normal
+  # screen; only a shell prompt or Claude gets PgUp turned into scrolling.
+  send "$w" "cat -v"
+  wait_for "[ \"\$(tmux display -p -t '$w' '#{pane_current_command}')\" = cat ]"
+  type_keys "$PGUP"
+  assert_eq "$(in_mode "$w")" 0 "no copy mode under cat"
+  wait_for "screen '$w' | grep -qF '^[[5~'"
+}
+
+test_pgup_reaches_less_without_alternate_screen() {
+  command -v less >/dev/null || return 0
+  local key w top; scroll_setup
+  seq 1 500 > "$T/f"
+  send "$w" "LESS=FRX less +G '$T/f'"
+  wait_for "screen '$w' | grep -q '^500\$'"
+  top=$(screen "$w" | head -1)
+  type_keys "$PGUP"
+  assert_eq "$(in_mode "$w")" 0 "no copy mode under less -X"
+  wait_for "[ \"\$(screen '$w' | head -1)\" != '$top' ]"
+}
+
+test_pgup_without_history_keeps_typing_working() {
+  local key w; key=$("$CT" -d "$W"); w=$(wid "$key" term1)
+  prompt "$w"; tmux clear-history -t "$w"
+  attach_client "$key"
+  type_keys "$PGUP"
+  assert_eq "$(in_mode "$w")" 0 "nothing to scroll: no copy mode"
+  type_keys 'echo typed-$((40+2))\r'
+  wait_for "screen '$w' | grep -q typed-42"
+}
+
+test_wheel_sends_arrows_to_fullscreen_programs_without_mouse() {
+  local key w; scroll_setup
+  # less, man: alternate screen, no mouse reporting. The terminal used to
+  # send arrows here; tmux's default would drop the wheel entirely.
+  send "$w" "printf '\033[?1049h'; cat -v"
+  wait_for "[ \"\$(tmux display -p -t '$w' '#{alternate_on}')\" = 1 ]"
+  type_keys "$WHEEL_UP"
+  type_keys '\033[<65;10;5M'
+  assert_eq "$(in_mode "$w")" 0 "no copy mode"
+  wait_for "screen '$w' | grep -qF '^[[A^[[A^[[A^[[B^[[B^[[B'"
+}
+
+# --- select-to-copy in shell tabs ---------------------------------------------
+
+# Drag in term1 from (3,5), released at (x,y). The client is 80x24, so row 24
+# is the status line (folder name at its left, then the tab list).
+drag_to() {
+  type_keys '\033[<0;3;5M'; type_keys '\033[<32;10;8M'
+  type_keys "\\033[<32;$1;$2M"; type_keys "\\033[<0;$1;$2m"; sleep 0.5
+}
+copied() { tmux show-buffer 2>/dev/null; }
+
+test_drag_in_pane_copies() {
+  local key w; scroll_setup
+  drag_to 15 10
+  assert_eq "$(in_mode "$w")" 0 "copy mode left"
+  [ -n "$(copied)" ] || bad "nothing copied"
+}
+
+test_drag_released_on_status_line_still_copies() {
+  local key w x; scroll_setup
+  for x in 20 3; do   # over the tab list, then over the folder name
+    drag_to "$x" 24
+    assert_eq "$(in_mode "$w")" 0 "copy mode left (x=$x)"
+    [ -n "$(copied)" ] || bad "nothing copied (x=$x)"
+    tmux delete-buffer 2>/dev/null
+  done
+}
+
+test_drag_released_in_other_split_still_copies() {
+  local key w left; scroll_setup
+  tmux split-window -h -t "$w"; prompt "$(tmux display -p -t "$w" '#{pane_id}')"
+  left=$(tmux list-panes -t "$w" -F '#{pane_id}' | head -1)
+  tmux select-pane -t "$left"
+  # Start in the left pane, release over the right one.
+  type_keys '\033[<0;3;5M'; type_keys '\033[<32;10;8M'
+  type_keys '\033[<32;60;8M'; type_keys '\033[<0;60;8m'; sleep 0.5
+  assert_eq "$(tmux list-panes -t "$w" -F '#{pane_in_mode}' | sort -u | paste -sd' ')" 0 "no pane left in copy mode"
+  [ -n "$(copied)" ] || bad "nothing copied"
+}
+
+test_drag_end_still_reaches_mouse_apps() {
+  local key w; scroll_setup
+  send "$w" "printf '\\033[?1049h\\033[?1002h\\033[?1006h'; cat -v"
+  wait_for "[ \"\$(tmux display -p -t '$w' '#{mouse_any_flag}')\" = 1 ]"
+  drag_to 15 10
+  assert_eq "$(in_mode "$w")" 0 "no copy mode in mouse app"
+  wait_for "screen '$w' | grep -qF '^[[<0;15;10m'"
+}
+
+test_reopen_upgrades_session_made_by_older_ct() {
+  local key; key=$("$CT" -d "$W")
+  # What an older ct left behind: no mouse, no PgUp binding.
+  tmux set -t "=$key:" -u mouse; tmux unbind -n PPage
+  "$CT" -d "$W" >/dev/null
+  assert_eq "$(tmux show -v -t "=$key:" mouse)" on "mouse after reopen"
+  assert_has "$(tmux list-keys -T root PPage)" "copy-mode -eu" "PgUp binding"
+}
+
+test_refresh_upgrades_live_sessions_in_place() {
+  local key k2 before; key=$("$CT" -d "$W"); mkdir -p "$W/b"; k2=$("$CT" -d "$W/b")
+  tmux new-session -d -s plain
+  for k in "$key" "$k2"; do tmux set -t "=$k:" -u mouse; done
+  tmux unbind -n PPage
+  before=$(tmux list-windows -a -F '#{window_id}' | paste -sd' ')
+  "$CT" _refresh || bad "refresh failed"
+  assert_eq "$(tmux show -v -t "=$key:" mouse)" on "first session"
+  assert_eq "$(tmux show -v -t "=$k2:" mouse)" on "second session"
+  assert_eq "$(tmux show -v -t =plain: mouse 2>/dev/null)" "" "plain session untouched"
+  assert_has "$(tmux list-keys -T root PPage)" "copy-mode -eu" "PgUp binding"
+  assert_has "$(tmux list-keys -T root WheelUpPane)" "@ct_key" "wheel binding"
+  assert_eq "$(tmux list-windows -a -F '#{window_id}' | paste -sd' ')" "$before" "no tab rebuilt"
+  assert_eq "$(wins "$key")" "term1 term2 claude1 claude2 claude3 claude4" "tabs intact"
+}
+
+test_installer_updates_open_workspaces_and_uninstall_restores_keys() {
+  local key stock_wheel out
+  # tmux's own default, from a separate throwaway server.
+  # tmux lists its built-in commands as { cmd }, rebound ones as "cmd".
+  stock_wheel=$(tmux -L stock -f /dev/null start-server \; list-keys -T root WheelUpPane |
+    sed 's/{ \([^}]*\) }/"\1"/g')
+  key=$("$CT" -d "$W")
+  tmux set -t "=$key:" -u mouse; tmux unbind -n PPage
+  out=$(bash "$HERE/../install.sh" 2>&1) || bad "install failed: $out"
+  assert_eq "$(tmux show -v -t "=$key:" mouse)" on "mouse after install"
+  assert_has "$(tmux list-keys -T root PPage)" "@ct_key" "PgUp after install"
+  out=$(bash "$HERE/../install.sh" --uninstall 2>&1) || bad "uninstall failed: $out"
+  assert_eq "$(tmux list-keys -T root PPage 2>/dev/null)" "" "PgUp unbound"
+  assert_eq "$(tmux list-keys -T root WheelDownPane 2>/dev/null)" "" "wheel-down unbound"
+  assert_eq "$(tmux list-keys -T root MouseDragEnd1Pane 2>/dev/null)" "" "drag-end unbound"
+  assert_eq "$(tmux list-keys -T root MouseDragEnd1StatusLeft 2>/dev/null)" "" "status drag-end unbound"
+  assert_eq "$(tmux list-keys -T root WheelUpPane)" "$stock_wheel" "stock wheel binding"
+  tmux has-session -t "=$key" || bad "uninstall killed the workspace"
+}
+
+test_missing_key_config_still_opens_workspace() {
+  local key out
+  mkdir -p "$T/share"; cp "$HERE/../share/ct/tab.bashrc" "$HERE/../share/ct/template" "$T/share/"
+  out=$(CT_SHARE=$T/share "$CT" -d "$W" 2>&1 >/dev/null) || bad "ct failed: $out"
+  assert_has "$out" "keys.tmux.conf" warning
+  key=$(CT_SHARE=$T/share "$CT" -d "$W" 2>/dev/null)
+  assert_eq "$(wins "$key")" "term1 term2 claude1 claude2 claude3 claude4" tabs
+  # A broken one: tmux prints its parse error on stdout; ct must not pass it on.
+  printf 'bind -n PPage {\n' > "$T/share/keys.tmux.conf"
+  out=$(CT_SHARE=$T/share "$CT" -d "$W" 2>/dev/null) || bad "ct failed with broken file"
+  assert_eq "$out" "$key" "stdout is just the session name"
+}
+
+test_refresh_without_server_starts_nothing() {
+  "$CT" _refresh || bad "refresh failed"
+  tmux list-sessions >/dev/null 2>&1 && bad "refresh started a tmux server"
+  return 0
+}
+
+# --- Claude renderer / hook failures -------------------------------------------
+
+test_claude_runs_fullscreen_in_ct_tabs() {
+  local key env; key=$("$CT" -d "$W")
+  start_claude "$key" claude1
+  env=$(tail -1 "$STUB_LOG.env")
+  assert_eq "${env%%|*}" 1 "CLAUDE_CODE_NO_FLICKER"
+  # Both variables reach Windows, each listed once.
+  assert_eq "$(tr ':' '\n' <<<"${env#*|}" | grep -cx CLAUDE_CODE_NO_FLICKER)" 1 "WSLENV renderer entry"
+  assert_eq "$(tr ':' '\n' <<<"${env#*|}" | grep -cx CT_TAB_FILE/p)" 1 "WSLENV tab-file entry"
+}
+
+test_resumed_claude_runs_fullscreen() {
+  local key; key=$("$CT" -d "$W")
+  start_claude "$key" claude1
+  "$CT" save; kill_server; : > "$STUB_LOG"; : > "$STUB_LOG.env"
+  "$CT" -d "$W" >/dev/null
+  wait_for "[ \$(grep -c -- --resume '$STUB_LOG') -eq 1 ]"
+  wait_for "[ -s '$STUB_LOG.env' ]"
+  assert_eq "$(cut -d'|' -f1 "$STUB_LOG.env")" 1 "resumed CLAUDE_CODE_NO_FLICKER"
+}
+
+test_user_can_keep_claude_default_renderer() {
+  echo 'export CLAUDE_CODE_NO_FLICKER=0' > "$HOME/.bashrc"
+  local key; key=$("$CT" -d "$W")
+  start_claude "$key" claude1
+  assert_eq "$(tail -1 "$STUB_LOG.env" | cut -d'|' -f1)" 0 "user's choice wins"
+}
+
+test_exec_ct_shell_upgrades_a_tab_opened_before_the_update() {
+  local key w tab; key=$("$CT" -d "$W"); w=$(wid "$key" claude1); tab=$(tab_of "$w")
+  # A tab shell from an older ct: no renderer setting in its environment.
+  send "$w" 'unset CLAUDE_CODE_NO_FLICKER; export WSLENV=CT_TAB_FILE/p'
+  send "$w" "exec $(printf %q "$CT") _shell"
+  start_claude "$key" claude1
+  assert_eq "$(tail -1 "$STUB_LOG.env" | cut -d'|' -f1)" 1 "renderer after reload"
+  assert_eq "$(tab_of "$w")" "$tab" "same tab id"
+  assert_eq "$(tail -1 "$STUB_LOG" | cut -d'|' -f1)" "$CT_STATE_DIR/$key/$tab.claude" "same conversation slot"
+}
+
+test_save_always_succeeds() {
+  local key; key=$("$CT" -d "$W")
+  # A non-ct session listed last used to make `ct save` exit 1.
+  tmux new-session -d -s zzz-plain
+  "$CT" save || bad "save exited $?"
+  return 0
+}
+
+test_save_hooks_never_put_a_tab_in_view_mode() {
+  local key; key=$("$CT" -d "$W")
+  tmux new-session -d -s zzz-plain
+  attach_client "$key"
+  # Fire the snapshot hooks: new tab, rename, close.
+  tmux new-window -t "=$key:" -n extra; prompt "$(wid "$key" extra)"
+  tmux rename-window -t "$(wid "$key" extra)" extra2
+  tmux kill-window -t "$(wid "$key" extra2)"
+  sleep 1
+  assert_eq "$(tmux list-panes -a -F '#{pane_in_mode}' | sort -u | paste -sd' ')" 0 "no pane in a mode"
 }
 
 test_hint_only_in_claude_tabs() {
@@ -239,7 +570,7 @@ test_detach_snapshot_catches_unhooked_changes() {
   attach_client "$key"
   send "$(wid "$key" term1)" "cd sub"
   wait_for "[ \"\$(cwd_of $key term1)\" = '$W/sub' ]"
-  pkill -HUP -f "script -qfc tmux attach"     # terminal window closed
+  kill -HUP "${CLIENTS[@]}"                   # terminal window closed
   wait_for "grep -qF '$W/sub' '$CT_STATE_DIR/$key/tabs.tsv'"
 }
 

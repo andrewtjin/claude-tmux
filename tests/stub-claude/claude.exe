@@ -4,6 +4,8 @@
 # SessionStart hook does: write the conversation id to $CT_TAB_FILE (the
 # resumed id for --resume, otherwise a fresh one). Then it idles like a TUI.
 printf '%s|%s\n' "${CT_TAB_FILE:-}" "$*" >> "${STUB_LOG:?STUB_LOG unset}"
+# What Windows claude.exe would be handed: the renderer switch and WSLENV.
+printf '%s|%s\n' "${CLAUDE_CODE_NO_FLICKER-unset}" "${WSLENV:-}" >> "$STUB_LOG.env"
 if [ "${1:-}" = --resume ]; then id=$2; else id=$(cat /proc/sys/kernel/random/uuid); fi
 [ -n "${CT_TAB_FILE:-}" ] && printf '%s\n' "$id" > "$CT_TAB_FILE"
 echo "STUB CLAUDE RUNNING $id"

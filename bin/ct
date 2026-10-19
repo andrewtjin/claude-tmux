@@ -168,15 +168,29 @@ build_session() {
   tmux set -t "=$key:" @ct_dir "$dir"
   # Tabs opened later with `prefix c` / splits also become ct tabs.
   tmux set -t "=$key:" default-command "$q _shell"
-  # Room for the whole tab suite: the default status bar spends ~40 columns
-  # on host + clock and truncates the session name, cutting tabs off at
-  # ordinary terminal widths. Show the folder name instead (this session only).
-  tmux set -t "=$key:" status-left "#[bold]#{=/24/...:#{b:@ct_dir}}#[nobold] | "
-  tmux set -t "=$key:" status-left-length 30
-  tmux set -t "=$key:" status-right ""
   # Only now may snapshots include it; a half-built session must never
   # overwrite good saved state.
   tmux set -t "=$key:" @ct_ready 1
+}
+
+# Look and feel of one ct session (target: "=<key>:" or "<session id>:").
+# Idempotent and separate from building, so `ct` and `ct _refresh` can bring
+# sessions made by an older ct up to date without restarting them.
+configure_session() {
+  local t=$1
+  # Room for the whole tab suite: the default status bar spends ~40 columns
+  # on host + clock and truncates the session name, cutting tabs off at
+  # ordinary terminal widths. Show the folder name instead (this session only).
+  tmux set -t "$t" status-left "#[bold]#{=/24/...:#{b:@ct_dir}}#[nobold] | "
+  tmux set -t "$t" status-left-length 30
+  tmux set -t "$t" status-right ""
+  # With mouse off, tmux leaves the terminal in its alternate screen without
+  # mouse reporting, so Windows Terminal turns the wheel into Up/Down arrow
+  # keys (shell/Claude history instead of scrolling). With it on, the wheel
+  # scrolls tmux's history, or reaches apps that ask for the mouse themselves
+  # (Claude's fullscreen mode). Shift+drag still gives the terminal's own
+  # selection.
+  tmux set -t "$t" mouse on
 }
 
 # Server-wide setup, idempotent: snapshot hooks plus one background saver.
@@ -184,11 +198,17 @@ ensure_server() {
   local q h pid
   q=$(printf %q "$CT_BIN")
   for h in client-detached after-new-window window-unlinked after-rename-window; do
-    tmux set-hook -g "$h[$HOOK_SLOT]" "run-shell -b '$q save >/dev/null 2>&1'"
+    tmux set-hook -g "$h[$HOOK_SLOT]" "run-shell -b '$q save >/dev/null 2>&1 || true'"
   done
+  # Wheel and PgUp scrolling in ct panes (bindings are server-wide but
+  # guarded to ct sessions; see the file).
+  # A nicety: a missing or broken file must not keep the workspace from opening.
+  # tmux reports parse errors on stdout, which would corrupt `ct -d`'s output.
+  tmux source-file "$CT_SHARE/keys.tmux.conf" >/dev/null 2>&1 ||
+    warn "couldn't load $CT_SHARE/keys.tmux.conf; wheel/PgUp scrolling not set up"
   pid=$(tmux show -gqv @ct_saver)
   if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
-    tmux run-shell -b "$q _saver >/dev/null 2>&1"
+    tmux run-shell -b "$q _saver >/dev/null 2>&1 || true"
   fi
 }
 
@@ -204,11 +224,16 @@ attach() {
 
 # Snapshot every ready ct session. Targets sessions by id, so it also works if
 # a session was renamed.
+#
+# Always succeeds: tmux hooks run it, and tmux reports a failing hook command
+# by putting the active pane in view mode ("'ct save' returned 1"), which
+# freezes that tab's display and swallows its keystrokes.
 cmd_save() {
   local sid key ready
   while IFS=$SEP read -r sid key ready; do
-    [ "$ready" = 1 ] && [ -n "$key" ] && { save_session "$sid" "$key" || true; }
+    if [ "$ready" = 1 ] && [ -n "$key" ]; then save_session "$sid" "$key" || true; fi
   done < <(tmux list-sessions -F "#{session_id}$SEP#{@ct_key}$SEP#{@ct_ready}" 2>/dev/null)
+  return 0
 }
 
 # Write <state>/<key>/tabs.tsv atomically (temp file + rename) and drop
@@ -287,14 +312,29 @@ cmd_shell() {
     if [ -n "$key" ]; then
       mkdir -p "$(state_dir "$key")"
       export CT_TAB_FILE="$(state_dir "$key")/$tab.claude"
-      # WSLENV forwards CT_TAB_FILE to Windows claude.exe; /p maps the path.
-      case ":${WSLENV:-}:" in
-        *:CT_TAB_FILE/p:*) ;;
-        *) local w=${WSLENV:-}; w=${w%:}; export WSLENV="${w:+$w:}CT_TAB_FILE/p" ;;
-      esac
+      # /p: Windows claude.exe gets the path translated (C:\..., \\wsl.localhost\...).
+      wslenv_add CT_TAB_FILE/p
     fi
   fi
+  # Claude runs fullscreen in ct tabs. Its default renderer writes into the
+  # pane's normal screen, so the wheel and dragging fall to tmux copy mode,
+  # which freezes the view while Claude keeps drawing underneath and takes
+  # the keys typed meanwhile. Fullscreen Claude handles the wheel, PgUp/PgDn
+  # and select-to-copy itself (straight to the Windows clipboard).
+  # A value set by the user (e.g. 0 in ~/.bashrc, which the tab sources
+  # later) still wins.
+  export CLAUDE_CODE_NO_FLICKER=${CLAUDE_CODE_NO_FLICKER:-1}
+  wslenv_add CLAUDE_CODE_NO_FLICKER
   exec bash --rcfile "$CT_SHARE/tab.bashrc" -i
+}
+
+# Add an entry (NAME or NAME/flags) to WSLENV, the list of variables WSL
+# passes to Windows programs such as claude.exe. No duplicates.
+wslenv_add() {
+  case ":${WSLENV:-}:" in
+    *:"$1":*) ;;
+    *) local w=${WSLENV:-}; w=${w%:}; export WSLENV="${w:+$w:}$1" ;;
+  esac
 }
 
 # Called by a tab shell's EXIT trap when the user exits it (not on hangup).
@@ -326,6 +366,18 @@ cmd_ls() {
   done
 }
 
+# Bring live sessions up to this version's settings in place (run by the
+# installer). No-op without a tmux server: never starts one.
+cmd_refresh() {
+  local sid key
+  tmux list-sessions >/dev/null 2>&1 || return 0
+  while IFS=$SEP read -r sid key; do
+    # A session can close mid-loop; never let that skip ensure_server.
+    [ -n "$key" ] && { configure_session "$sid:" 2>/dev/null || true; }
+  done < <(tmux list-sessions -F "#{session_id}$SEP#{@ct_key}")
+  ensure_server
+}
+
 cmd_reset() {
   local dir key
   dir=$(resolve_dir "${1:-}")
@@ -348,6 +400,7 @@ main() {
     _shell) shift; cmd_shell "$@" ;;
     _saver) cmd_saver; return ;;
     _closed) shift; cmd_closed "$@"; return ;;
+    _refresh) cmd_refresh; return ;;
     -d) detach=1; shift ;;
     -*) die "unknown option: $1 (see ct --help)" ;;
   esac
@@ -355,6 +408,8 @@ main() {
   dir=$(resolve_dir "${1:-}")
   key=$(key_for "$dir")
   has_session "$key" || build_session "$key" "$dir"
+  # Every open, not just on build: also upgrades sessions an older ct made.
+  configure_session "=$key:"
   ensure_server
   cmd_save
   if [ "$detach" = 1 ]; then printf '%s\n' "$key"; else attach "$key"; fi
