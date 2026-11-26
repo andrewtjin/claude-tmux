@@ -582,14 +582,16 @@ test_restore_resumes_through_the_launcher_each_tab_used() {
 
 test_quit_claude_under_cctl_restores_as_plain_slot() {
   local key w; key=$("$CT" -d "$W")
-  start_claude "$key" claude1 'cctl claude'
+  start_claude "$key" claude1 'cctl claude'; start_claude "$key" claude2 'cctl claude'
   w=$(wid "$key" claude1)
   tmux send-keys -t "$w" q Enter
   wait_for "! pgrep -P \$(tmux display -p -t $w '#{pane_pid}') -x node.exe"
   "$CT" save; kill_server; : > "$STUB_LOG"
   "$CT" -d "$W" >/dev/null
+  wait_for "grep -q -- --resume '$STUB_LOG'"
   prompt "$(wid "$key" claude1)"
-  assert_eq "$(wc -l < "$STUB_LOG")" 0 "no Claude relaunched"
+  assert_eq "$(wc -l < "$STUB_LOG")" 1 "only the tab still running Claude relaunched it"
+  assert_has "$(screen "$(wid "$key" claude1)")" "open Claude here" hint
 }
 
 test_restore_keeps_cwd_names_and_active_tab() {

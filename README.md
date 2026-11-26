@@ -55,7 +55,8 @@ To change the default tabs, edit `~/.config/ct/template` (one `name kind` per li
   detaches, when tabs are added, closed or renamed, and every 60 s by a background saver.
 - **Per-tab Claude conversations:** every tab gets a `CT_TAB_FILE`, which reaches Windows `claude.exe` via
   `WSLENV=CT_TAB_FILE/p`. The Claude `SessionStart` hook writes the current conversation id into it, covering startup,
-  `/clear` and `/resume`. On restore, a tab where Claude was running reopens it with `claude --resume <id>`. Outside ct
+  `/clear` and `/resume`. On restore, a tab where Claude was running reopens it with `claude --resume <id>`, or with
+  `cctl claude --resume <id>` if it was started through [cctl](https://github.com/andrewtjin/claude-control). Outside ct
   tabs the hook does nothing.
 - ct sessions get a compact status bar (folder name, then tabs) so all six tabs fit. Other tmux sessions are untouched,
   and no `~/.tmux.conf` is needed.
@@ -93,7 +94,7 @@ To change the default tabs, edit `~/.config/ct/template` (one `name kind` per li
 ## Tests
 
 ```bash
-bash tests/test_ct.sh            # inside WSL: 63 integration tests (isolated tmux server + stub claude)
+bash tests/test_ct.sh            # inside WSL: 65 integration tests (isolated tmux server + stub claude)
 node tests/test_hook.js          # Claude hook
 node tests/test_settings_hook.js # settings.json editor
 ```

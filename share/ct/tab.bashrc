@@ -18,13 +18,18 @@ __ct_hint() {
 if [ -n "${CT_RESUME:-}" ]; then
   __ct_id=$CT_RESUME
   unset CT_RESUME
-  claude --resume "$__ct_id" || __ct_hint
+  # Reopened the way it was started, so a cctl session stays under cctl.
+  if [ "${CT_VIA:-}" = cctl ]; then
+    cctl claude --resume "$__ct_id" || __ct_hint
+  else
+    claude --resume "$__ct_id" || __ct_hint
+  fi
   unset __ct_id
 elif [ "${CT_KIND:-}" = claude ]; then
   __ct_hint
 fi
 # Splits inside this tab must not re-run the resume or re-print the hint.
-unset CT_KIND
+unset CT_KIND CT_VIA
 
 # Tell ct when the user exits this shell (exit / Ctrl-D) so closing the last
 # tab ends the workspace. A hangup (terminal closed, tmux server killed, WSL

@@ -34,6 +34,8 @@ HOOK_SLOT=77
 SEP=$'\x1f'
 TAB_RE='^[0-9a-f]{8}$'
 UUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+# Command line of `cctl claude`: the shim, then node on cctl's bin.js.
+CCTL_RE='cctl([/\\]dist[/\\]bin\.js)? claude( |$)'
 
 die() { printf 'ct: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'ct: %s\n' "$*" >&2; }
@@ -74,7 +76,8 @@ state_dir() { printf '%s/%s' "$CT_STATE_DIR" "$1"; }
 
 # --- building a workspace -----------------------------------------------------
 
-# Rows to build, one per tab: tab<TAB>kind<TAB>active<TAB>resume<TAB>name<TAB>cwd.
+# Rows to build, one per tab:
+# tab<TAB>kind<TAB>active<TAB>resume<TAB>via<TAB>name<TAB>cwd.
 # Saved state if it has any valid tab, else the template.
 plan_tabs() {
   local key=$1 dir=$2 sd rows
@@ -89,19 +92,20 @@ plan_tabs() {
 
 # Saved snapshot -> rows. Invalid lines are skipped. A tab resumes Claude only
 # if Claude was running at the last save and the hook recorded a valid id.
+# `running` is 0, or how Claude was started there: 1 (claude) or cctl.
 plan_from_state() {
   local sd=$1 dir=$2 tab kind active running name cwd extra resume
   while IFS=$'\t' read -r tab kind active running name cwd extra; do
     [[ $tab =~ $TAB_RE ]] || continue
     [[ $kind == shell || $kind == claude ]] || continue
-    [[ $active == [01] && $running == [01] && -z $extra && -n $name ]] || continue
+    [[ $active == [01] && $running =~ ^(0|1|cctl)$ && -z $extra && -n $name ]] || continue
     [ -d "$cwd" ] || cwd=$dir   # folder moved or deleted since: fall back
     resume=-
-    if [ "$running" = 1 ] && [ -f "$sd/$tab.claude" ]; then
+    if [ "$running" != 0 ] && [ -f "$sd/$tab.claude" ]; then
       resume=$(tr -d '\r\n ' < "$sd/$tab.claude")
       [[ $resume =~ $UUID_RE ]] || resume=-
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$tab" "$kind" "$active" "$resume" "$name" "$cwd"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$tab" "$kind" "$active" "$resume" "$running" "$name" "$cwd"
   done < "$sd/tabs.tsv"
 }
 
@@ -118,7 +122,7 @@ plan_from_template() {
         warn "$f: ignoring '$name $kind' (kind must be shell or claude)"
         continue
       fi
-      rows+=$(printf '%s\t%s\t%s\t-\t%s\t%s' \
+      rows+=$(printf '%s\t%s\t%s\t-\t0\t%s\t%s' \
         "$(new_tab_id)" "$kind" "$first" "${name//[^A-Za-z0-9_.-]/_}" "$dir")$'\n'
       first=0
     done < "$f"
@@ -126,7 +130,7 @@ plan_from_template() {
   done
   if [ -z "$rows" ]; then
     warn "no usable template; using term1 + claude1"
-    rows=$(printf '%s\tshell\t1\t-\tterm1\t%s\n%s\tclaude\t0\t-\tclaude1\t%s' \
+    rows=$(printf '%s\tshell\t1\t-\t0\tterm1\t%s\n%s\tclaude\t0\t-\t0\tclaude1\t%s' \
       "$(new_tab_id)" "$dir" "$(new_tab_id)" "$dir")$'\n'
   fi
   printf '%s' "$rows"
@@ -140,12 +144,12 @@ plan_from_template() {
 # `new-session -e` sets the *session* environment, so the first tab's id (and
 # its resume id) would leak into every tab opened later.
 build_session() {
-  local key=$1 dir=$2 q tab kind active resume name cwd wid cmd out active_wid="" first=1
+  local key=$1 dir=$2 q tab kind active resume via name cwd wid cmd out active_wid="" first=1
   q=$(printf %q "$CT_BIN")
-  while IFS=$'\t' read -r tab kind active resume name cwd; do
-    # All fields are validated tokens (key, hex id, kind, uuid): safe unquoted.
+  while IFS=$'\t' read -r tab kind active resume via name cwd; do
+    # All fields are validated tokens (key, hex id, kind, uuid, via): safe unquoted.
     cmd="$q _shell $key $tab $kind"
-    [ "$resume" != - ] && cmd+=" $resume"
+    [ "$resume" != - ] && cmd+=" $resume $via"
     if [ "$first" = 1 ]; then
       if ! out=$(tmux new-session -d -P -F '#{window_id}' -s "$key" -n "$name" -c "$cwd" "$cmd" 2>&1); then
         # Lost a race with another `ct` opening the same folder: use theirs.
@@ -263,7 +267,9 @@ save_session() {
   comm=$(basename -- "$CT_CLAUDE"); comm=${comm:0:15}   # pgrep matches 15-char comm
   # A window counts as a Claude tab if any of its panes has Claude as a child.
   while IFS=$SEP read -r wid pid; do
-    if pgrep -P "$pid" -x "$comm" >/dev/null 2>&1; then claude_in[$wid]=1; fi
+    if pgrep -P "$pid" -x "$comm" >/dev/null 2>&1; then claude_in[$wid]=1
+    # cctl runs Claude under node, so only the command line names it.
+    elif pgrep -P "$pid" -f "$CCTL_RE" >/dev/null 2>&1; then claude_in[$wid]=cctl; fi
   done < <(tmux list-panes -s -t "$sid" -F "#{window_id}$SEP#{pane_pid}" 2>/dev/null)
   tmp=$(mktemp "$sd/.tabs.XXXXXX")
   while IFS=$SEP read -r wid tab kind active name cwd; do
@@ -301,15 +307,16 @@ cmd_saver() {
 # Entry point of every tab: tag the window, point Claude's hook at this tab's
 # conversation file, then become the user's shell. Must never fail to give a
 # shell, so errors here are tolerated rather than fatal.
-#   ct _shell <key> <tab> <kind> [resume-id]   tab built by ct
-#   ct _shell                                  tab opened by hand (default-command)
+#   ct _shell <key> <tab> <kind> [resume-id via]   tab built by ct
+#   ct _shell                                      tab opened by hand (default-command)
 cmd_shell() {
   set +e
   local pane=${TMUX_PANE:-} key=${1:-} tab=${2:-}
-  unset CT_KIND CT_RESUME
+  unset CT_KIND CT_RESUME CT_VIA
   # Only for the rcfile of this one shell; never session-wide.
   [ -n "${3:-}" ] && export CT_KIND=$3
   [ -n "${4:-}" ] && export CT_RESUME=$4
+  [ -n "${5:-}" ] && export CT_VIA=$5
   if [ -n "$pane" ]; then
     [ -n "$key" ] || key=$(tmux show -qv -t "$pane" @ct_key 2>/dev/null)
     # Splits share their window's tab (and so its conversation file).
