@@ -11,6 +11,8 @@ CT=$(readlink -f "$HERE/../bin/ct")
 STUB=$HERE/stub-claude/claude.exe
 FILTER=${1:-}
 export TERM=${TERM:-xterm-256color}
+# First on PATH, so no test can reach a real cctl.
+export PATH=$HERE/stub-cctl:$PATH
 
 pass=0 fail=0 failed_names=()
 
@@ -79,7 +81,7 @@ send() { prompt "$1"; tmux send-keys -t "$1" "$2" Enter; }
 # Start (stub) Claude in a tab and wait until the "hook" recorded its id.
 start_claude() {
   local w; w=$(wid "$1" "$2")
-  send "$w" claude
+  send "$w" "${3:-claude}"
   wait_for "[ -s '$CT_STATE_DIR/$1/$(tab_of "$w").claude' ]"
 }
 claude_id() { cat "$CT_STATE_DIR/$1/$(tab_of "$(wid "$1" "$2")").claude"; }
@@ -562,6 +564,32 @@ test_quit_claude_restores_as_plain_slot() {
   prompt "$(wid "$key" claude1)"
   assert_eq "$(wc -l < "$STUB_LOG")" 0 "no Claude relaunched"
   assert_has "$(screen "$(wid "$key" claude1)")" "open Claude here" hint
+}
+
+test_restore_resumes_through_the_launcher_each_tab_used() {
+  local key id1 id2 t1 t2 log
+  key=$("$CT" -d "$W")
+  start_claude "$key" claude1; start_claude "$key" claude2 'cctl claude'
+  id1=$(claude_id "$key" claude1); id2=$(claude_id "$key" claude2)
+  t1=$(tab_of "$(wid "$key" claude1)"); t2=$(tab_of "$(wid "$key" claude2)")
+  "$CT" save; kill_server; : > "$STUB_LOG"
+  "$CT" -d "$W" >/dev/null
+  wait_for "[ \$(grep -c -- --resume '$STUB_LOG') -ge 2 ]"
+  log=$(cat "$STUB_LOG")
+  assert_has "$log" "$t1.claude|--resume $id1" "claude tab resumed by claude"
+  assert_has "$log" "$t2.claude|cctl claude --resume $id2" "cctl tab resumed by cctl"
+}
+
+test_quit_claude_under_cctl_restores_as_plain_slot() {
+  local key w; key=$("$CT" -d "$W")
+  start_claude "$key" claude1 'cctl claude'
+  w=$(wid "$key" claude1)
+  tmux send-keys -t "$w" q Enter
+  wait_for "! pgrep -P \$(tmux display -p -t $w '#{pane_pid}') -x node.exe"
+  "$CT" save; kill_server; : > "$STUB_LOG"
+  "$CT" -d "$W" >/dev/null
+  prompt "$(wid "$key" claude1)"
+  assert_eq "$(wc -l < "$STUB_LOG")" 0 "no Claude relaunched"
 }
 
 test_restore_keeps_cwd_names_and_active_tab() {

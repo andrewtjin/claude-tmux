@@ -1,0 +1,7 @@
+#!/bin/bash
+# Sourced, not exec'd: under real cctl the tab's child stays node.exe.
+shift
+[ "${1:-}" = claude ] || exit 2
+shift
+STUB_VIA='cctl claude '
+. "$(dirname "$0")/../stub-claude/claude.exe"

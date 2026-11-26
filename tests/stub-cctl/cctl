@@ -1,0 +1,4 @@
+#!/bin/sh
+# Like cctl's npm shim: exec node on bin.js, so the tab's child is node.exe.
+d=$(dirname "$0")
+exec "$d/node.exe" "$d/node_modules/@andrewtjin/cctl/dist/bin.js" "$@"
